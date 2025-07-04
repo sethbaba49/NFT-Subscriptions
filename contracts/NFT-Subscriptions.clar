@@ -10,6 +10,10 @@
 (define-constant err-service-not-found (err u106))
 (define-constant err-service-already-exists (err u107))
 
+(define-constant err-gift-not-found (err u108))
+(define-constant err-gift-already-claimed (err u109))
+(define-constant err-cannot-gift-self (err u110))
+
 (define-data-var token-id-nonce uint u1)
 
 (define-map services
@@ -243,5 +247,126 @@
     (asserts! (is-eq tx-sender owner) err-not-token-owner)
     (map-delete subscriptions { token-id: token-id })
     (nft-burn? subscription-nft token-id owner)
+  )
+)
+
+
+(define-map gift-registry
+  { gift-id: uint }
+  {
+    service-id: uint,
+    gifter: principal,
+    recipient: principal,
+    subscription-type: (string-ascii 10),
+    claimed: bool,
+    created-block: uint
+  }
+)
+
+(define-data-var gift-id-nonce uint u1)
+
+(define-read-only (get-gift (gift-id uint))
+  (map-get? gift-registry { gift-id: gift-id })
+)
+
+(define-read-only (get-pending-gifts (recipient-addr principal))
+  (get gifts (fold check-and-add-pending-gift (list u1 u2 u3 u4 u5 u6 u7 u8 u9 u10 u11 u12 u13 u14 u15 u16 u17 u18 u19 u20) 
+    { gifts: (list), addr: recipient-addr }))
+)
+
+(define-read-only (check-and-add-pending-gift (gift-id uint) (state { gifts: (list 20 uint), addr: principal }))
+  (match (map-get? gift-registry { gift-id: gift-id })
+    gift (if (and (is-eq (get recipient gift) (get addr state)) (not (get claimed gift)))
+           { gifts: (unwrap-panic (as-max-len? (append (get gifts state) gift-id) u20)), addr: (get addr state) }
+           state)
+    state
+  )
+)
+
+(define-read-only (check-gift-for-recipient (gift-id uint) (recipient principal))
+  (match (map-get? gift-registry { gift-id: gift-id })
+    gift (and (is-eq (get recipient gift) recipient) (not (get claimed gift)))
+    false
+  )
+)
+
+(define-public (gift-monthly-subscription (service-id uint) (recipient principal))
+  (let
+    (
+      (gift-id (var-get gift-id-nonce))
+      (service (unwrap! (map-get? services { service-id: service-id }) err-service-not-found))
+    )
+    (asserts! (get active service) err-service-not-found)
+    (asserts! (not (is-eq tx-sender recipient)) err-cannot-gift-self)
+    (asserts! (>= (stx-get-balance tx-sender) (get monthly-price service)) err-insufficient-payment)
+    (try! (stx-transfer? (get monthly-price service) tx-sender contract-owner))
+    (map-set gift-registry
+      { gift-id: gift-id }
+      {
+        service-id: service-id,
+        gifter: tx-sender,
+        recipient: recipient,
+        subscription-type: "monthly",
+        claimed: false,
+        created-block: stacks-block-height
+      }
+    )
+    (var-set gift-id-nonce (+ gift-id u1))
+    (ok gift-id)
+  )
+)
+
+(define-public (gift-yearly-subscription (service-id uint) (recipient principal))
+  (let
+    (
+      (gift-id (var-get gift-id-nonce))
+      (service (unwrap! (map-get? services { service-id: service-id }) err-service-not-found))
+    )
+    (asserts! (get active service) err-service-not-found)
+    (asserts! (not (is-eq tx-sender recipient)) err-cannot-gift-self)
+    (asserts! (>= (stx-get-balance tx-sender) (get yearly-price service)) err-insufficient-payment)
+    (try! (stx-transfer? (get yearly-price service) tx-sender contract-owner))
+    (map-set gift-registry
+      { gift-id: gift-id }
+      {
+        service-id: service-id,
+        gifter: tx-sender,
+        recipient: recipient,
+        subscription-type: "yearly",
+        claimed: false,
+        created-block: stacks-block-height
+      }
+    )
+    (var-set gift-id-nonce (+ gift-id u1))
+    (ok gift-id)
+  )
+)
+
+(define-public (claim-gift (gift-id uint))
+  (let
+    (
+      (gift (unwrap! (map-get? gift-registry { gift-id: gift-id }) err-gift-not-found))
+      (token-id (var-get token-id-nonce))
+      (duration-blocks (if (is-eq (get subscription-type gift) "monthly") u4320 u52560))
+    )
+    (asserts! (is-eq tx-sender (get recipient gift)) err-not-token-owner)
+    (asserts! (not (get claimed gift)) err-gift-already-claimed)
+    (try! (nft-mint? subscription-nft token-id tx-sender))
+    (map-set subscriptions
+      { token-id: token-id }
+      {
+        service-id: (get service-id gift),
+        subscriber: tx-sender,
+        start-block: stacks-block-height,
+        end-block: (+ stacks-block-height duration-blocks),
+        subscription-type: (get subscription-type gift)
+      }
+    )
+    (map-set gift-registry
+      { gift-id: gift-id }
+      (merge gift { claimed: true })
+    )
+    (var-set token-id-nonce (+ token-id u1))
+    (ok token-id)
   )
 )
