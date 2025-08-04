@@ -370,3 +370,89 @@
     (ok token-id)
   )
 )
+
+(define-map service-analytics
+  { service-id: uint }
+  {
+    total-subscriptions: uint,
+    monthly-subscriptions: uint,
+    yearly-subscriptions: uint,
+    total-revenue: uint,
+    renewals-count: uint
+  }
+)
+
+(define-map global-analytics uint
+  {
+    total-services: uint,
+    total-active-subscriptions: uint,
+    total-revenue: uint,
+    most-popular-service: uint
+  }
+)
+
+(define-read-only (get-service-analytics (service-id uint))
+  (default-to 
+    { total-subscriptions: u0, monthly-subscriptions: u0, yearly-subscriptions: u0, 
+      total-revenue: u0, renewals-count: u0 }
+    (map-get? service-analytics { service-id: service-id })
+  )
+)
+
+(define-read-only (get-global-analytics)
+  (default-to 
+    { total-services: u0, total-active-subscriptions: u0, total-revenue: u0, most-popular-service: u1 }
+    (map-get? global-analytics u0)
+  )
+)
+
+(define-read-only (get-service-conversion-rate (service-id uint))
+  (let
+    (
+      (analytics (get-service-analytics service-id))
+      (total-subs (get total-subscriptions analytics))
+      (renewals (get renewals-count analytics))
+    )
+    (if (> total-subs u0)
+      (ok (/ (* renewals u100) total-subs))
+      (ok u0)
+    )
+  )
+)
+
+(define-private (update-service-analytics (service-id uint) (subscription-type (string-ascii 10)) (revenue uint) (is-renewal bool))
+  (let
+    (
+      (current-analytics (get-service-analytics service-id))
+      (is-monthly (is-eq subscription-type "monthly"))
+      (new-analytics {
+        total-subscriptions: (+ (get total-subscriptions current-analytics) (if is-renewal u0 u1)),
+        monthly-subscriptions: (+ (get monthly-subscriptions current-analytics) (if (and is-monthly (not is-renewal)) u1 u0)),
+        yearly-subscriptions: (+ (get yearly-subscriptions current-analytics) (if (and (not is-monthly) (not is-renewal)) u1 u0)),
+        total-revenue: (+ (get total-revenue current-analytics) revenue),
+        renewals-count: (+ (get renewals-count current-analytics) (if is-renewal u1 u0))
+      })
+    )
+    (map-set service-analytics { service-id: service-id } new-analytics)
+    (update-global-analytics service-id new-analytics)
+  )
+)
+
+(define-private (update-global-analytics (service-id uint) (service-analytics-data { total-subscriptions: uint, monthly-subscriptions: uint, yearly-subscriptions: uint, total-revenue: uint, renewals-count: uint }))
+  (let
+    (
+      (global (get-global-analytics))
+      (current-service-total (get total-subscriptions service-analytics-data))
+      (popular-service (if (> current-service-total 
+        (get total-subscriptions (get-service-analytics (get most-popular-service global))))
+        service-id
+        (get most-popular-service global)))
+    )
+    (map-set global-analytics u0 {
+      total-services: (get total-services global),
+      total-active-subscriptions: (+ (get total-active-subscriptions global) u1),
+      total-revenue: (+ (get total-revenue global) (get total-revenue service-analytics-data)),
+      most-popular-service: popular-service
+    })
+  )
+)
