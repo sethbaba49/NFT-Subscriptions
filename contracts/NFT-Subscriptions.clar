@@ -14,6 +14,10 @@
 (define-constant err-gift-already-claimed (err u109))
 (define-constant err-cannot-gift-self (err u110))
 
+(define-constant err-subscription-not-active (err u111))
+(define-constant err-subscription-already-paused (err u112))
+(define-constant err-subscription-not-paused (err u113))
+
 (define-data-var token-id-nonce uint u1)
 
 (define-map services
@@ -454,5 +458,63 @@
       total-revenue: (+ (get total-revenue global) (get total-revenue service-analytics-data)),
       most-popular-service: popular-service
     })
+  )
+)
+
+
+(define-map paused-subscriptions
+  { token-id: uint }
+  { paused-at-block: uint, remaining-blocks: uint }
+)
+
+(define-read-only (is-subscription-paused (token-id uint))
+  (is-some (map-get? paused-subscriptions { token-id: token-id }))
+)
+
+(define-read-only (get-pause-details (token-id uint))
+  (map-get? paused-subscriptions { token-id: token-id })
+)
+
+(define-read-only (is-subscription-truly-active (token-id uint))
+  (match (map-get? subscriptions { token-id: token-id })
+    subscription
+    (ok (and 
+      (>= (get end-block subscription) stacks-block-height)
+      (not (is-subscription-paused token-id))))
+    (err err-token-not-found)
+  )
+)
+
+(define-public (pause-subscription (token-id uint))
+  (let
+    (
+      (subscription (unwrap! (map-get? subscriptions { token-id: token-id }) err-token-not-found))
+      (remaining-blocks (- (get end-block subscription) stacks-block-height))
+    )
+    (asserts! (is-eq (some tx-sender) (nft-get-owner? subscription-nft token-id)) err-not-token-owner)
+    (asserts! (>= (get end-block subscription) stacks-block-height) err-subscription-expired)
+    (asserts! (not (is-subscription-paused token-id)) err-subscription-already-paused)
+    (map-set paused-subscriptions
+      { token-id: token-id }
+      { paused-at-block: stacks-block-height, remaining-blocks: remaining-blocks }
+    )
+    (ok true)
+  )
+)
+
+(define-public (resume-subscription (token-id uint))
+  (let
+    (
+      (subscription (unwrap! (map-get? subscriptions { token-id: token-id }) err-token-not-found))
+      (pause-details (unwrap! (map-get? paused-subscriptions { token-id: token-id }) err-subscription-not-paused))
+      (new-end-block (+ stacks-block-height (get remaining-blocks pause-details)))
+    )
+    (asserts! (is-eq (some tx-sender) (nft-get-owner? subscription-nft token-id)) err-not-token-owner)
+    (map-set subscriptions
+      { token-id: token-id }
+      (merge subscription { end-block: new-end-block })
+    )
+    (map-delete paused-subscriptions { token-id: token-id })
+    (ok new-end-block)
   )
 )
