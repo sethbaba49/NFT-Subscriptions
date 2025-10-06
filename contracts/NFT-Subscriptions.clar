@@ -18,6 +18,10 @@
 (define-constant err-subscription-already-paused (err u112))
 (define-constant err-subscription-not-paused (err u113))
 
+(define-constant err-referral-already-claimed (err u114))
+(define-constant err-referral-invalid (err u115))
+(define-constant referral-bonus-blocks u720)
+
 (define-data-var token-id-nonce uint u1)
 
 (define-map services
@@ -516,5 +520,40 @@
     )
     (map-delete paused-subscriptions { token-id: token-id })
     (ok new-end-block)
+  )
+)
+
+(define-map referral-claims
+  { referee-token-id: uint } bool
+)
+
+(define-read-only (has-claimed-referral (referee-token-id uint))
+  (is-some (map-get? referral-claims { referee-token-id: referee-token-id }))
+)
+
+(define-public (claim-referral-bonus (referee-token-id uint) (referrer-token-id uint))
+  (let
+    (
+      (referee-sub (unwrap! (map-get? subscriptions { token-id: referee-token-id }) err-token-not-found))
+      (referrer-sub (unwrap! (map-get? subscriptions { token-id: referrer-token-id }) err-token-not-found))
+      (referee-owner (unwrap! (nft-get-owner? subscription-nft referee-token-id) err-token-not-found))
+      (referrer-owner (unwrap! (nft-get-owner? subscription-nft referrer-token-id) err-token-not-found))
+    )
+    (asserts! (is-eq tx-sender referee-owner) err-not-token-owner)
+    (asserts! (not (is-eq referee-owner referrer-owner)) err-referral-invalid)
+    (asserts! (is-eq (get service-id referee-sub) (get service-id referrer-sub)) err-referral-invalid)
+    (asserts! (>= (get end-block referee-sub) stacks-block-height) err-subscription-expired)
+    (asserts! (>= (get end-block referrer-sub) stacks-block-height) err-subscription-expired)
+    (asserts! (is-none (map-get? referral-claims { referee-token-id: referee-token-id })) err-referral-already-claimed)
+    (map-set subscriptions
+      { token-id: referee-token-id }
+      (merge referee-sub { end-block: (+ (get end-block referee-sub) referral-bonus-blocks) })
+    )
+    (map-set subscriptions
+      { token-id: referrer-token-id }
+      (merge referrer-sub { end-block: (+ (get end-block referrer-sub) referral-bonus-blocks) })
+    )
+    (map-set referral-claims { referee-token-id: referee-token-id } true)
+    (ok true)
   )
 )
