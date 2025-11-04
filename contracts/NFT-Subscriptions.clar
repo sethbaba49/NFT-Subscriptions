@@ -22,6 +22,11 @@
 (define-constant err-referral-invalid (err u115))
 (define-constant referral-bonus-blocks u720)
 
+(define-constant err-discount-not-found (err u116))
+(define-constant err-discount-expired (err u117))
+(define-constant err-discount-max-uses-reached (err u118))
+(define-constant err-invalid-discount-percentage (err u119))
+
 (define-data-var token-id-nonce uint u1)
 
 (define-map services
@@ -555,5 +560,105 @@
     )
     (map-set referral-claims { referee-token-id: referee-token-id } true)
     (ok true)
+  )
+)
+
+(define-map discount-codes
+  { code-hash: (buff 32) }
+  {
+    service-id: uint,
+    discount-percentage: uint,
+    max-uses: uint,
+    current-uses: uint,
+    expiry-block: uint,
+    active: bool
+  }
+)
+
+(define-read-only (get-discount-code (code (string-ascii 20)))
+  (map-get? discount-codes { code-hash: (sha256 (unwrap-panic (to-consensus-buff? code))) })
+)
+
+(define-read-only (validate-discount-code (code (string-ascii 20)) (service-id uint))
+  (match (map-get? discount-codes { code-hash: (sha256 (unwrap-panic (to-consensus-buff? code))) })
+    discount
+    (ok (and
+      (get active discount)
+      (is-eq (get service-id discount) service-id)
+      (>= (get expiry-block discount) stacks-block-height)
+      (< (get current-uses discount) (get max-uses discount))))
+    (err err-discount-not-found)
+  )
+)
+
+(define-public (create-discount-code 
+  (code (string-ascii 20)) 
+  (service-id uint) 
+  (discount-percentage uint) 
+  (max-uses uint) 
+  (duration-blocks uint))
+  (let ((code-hash (sha256 (unwrap-panic (to-consensus-buff? code)))))
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (asserts! (is-some (map-get? services { service-id: service-id })) err-service-not-found)
+    (asserts! (and (> discount-percentage u0) (<= discount-percentage u100)) err-invalid-discount-percentage)
+    (map-set discount-codes
+      { code-hash: code-hash }
+      {
+        service-id: service-id,
+        discount-percentage: discount-percentage,
+        max-uses: max-uses,
+        current-uses: u0,
+        expiry-block: (+ stacks-block-height duration-blocks),
+        active: true
+      }
+    )
+    (ok true)
+  )
+)
+
+(define-private (apply-discount (original-price uint) (discount-percentage uint))
+  (- original-price (/ (* original-price discount-percentage) u100))
+)
+
+(define-private (increment-discount-usage (code-hash (buff 32)))
+  (match (map-get? discount-codes { code-hash: code-hash })
+    discount
+    (map-set discount-codes { code-hash: code-hash }
+      (merge discount { current-uses: (+ (get current-uses discount) u1) }))
+    false
+  )
+)
+
+(define-public (mint-monthly-with-discount (service-id uint) (discount-code (string-ascii 20)))
+  (let
+    (
+      (code-hash (sha256 (unwrap-panic (to-consensus-buff? discount-code))))
+      (discount (unwrap! (map-get? discount-codes { code-hash: code-hash }) err-discount-not-found))
+      (token-id (var-get token-id-nonce))
+      (service (unwrap! (map-get? services { service-id: service-id }) err-service-not-found))
+      (monthly-blocks u4320)
+      (discounted-price (apply-discount (get monthly-price service) (get discount-percentage discount)))
+    )
+    (asserts! (get active service) err-service-not-found)
+    (asserts! (get active discount) err-discount-expired)
+    (asserts! (is-eq (get service-id discount) service-id) err-service-not-found)
+    (asserts! (>= (get expiry-block discount) stacks-block-height) err-discount-expired)
+    (asserts! (< (get current-uses discount) (get max-uses discount)) err-discount-max-uses-reached)
+    (asserts! (>= (stx-get-balance tx-sender) discounted-price) err-insufficient-payment)
+    (try! (stx-transfer? discounted-price tx-sender contract-owner))
+    (try! (nft-mint? subscription-nft token-id tx-sender))
+    (map-set subscriptions
+      { token-id: token-id }
+      {
+        service-id: service-id,
+        subscriber: tx-sender,
+        start-block: stacks-block-height,
+        end-block: (+ stacks-block-height monthly-blocks),
+        subscription-type: "monthly"
+      }
+    )
+    (increment-discount-usage code-hash)
+    (var-set token-id-nonce (+ token-id u1))
+    (ok token-id)
   )
 )
